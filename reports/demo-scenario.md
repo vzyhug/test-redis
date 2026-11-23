@@ -71,8 +71,15 @@ Không chia sẻ cookie hoặc HAR. Cookie sessionId là thông tin xác thực.
 | system_auth_stats/total | Thống kê toàn hệ thống |
 | auth_event_receipts | Receipt chống áp dụng event trùng khi retry |
 | auth_sync_checkpoints | Cursor đã đồng bộ của từng stream |
+| latest_activity/global, latest_activity/user_<userId> | Snapshot event mới nhất toàn hệ thống và theo user; document được cập nhật lại, không tăng theo số log |
 
 Firestore không nhận password hash, cookie, Redis session ID thô hoặc management ID.
+
+### Tìm log mới nhất ngay trong Firebase Console
+
+Để xem dữ liệu đã có trước khi cập nhật code: vào Firestore Database → Data → **Query Builder**, chọn collection `activity_events`, đặt `Order by` là `occurred_at` theo thứ tự giảm dần (descending), đặt giới hạn 10 rồi chạy query. Nếu muốn chỉ xem một user, thêm điều kiện `user_id` bằng `1001` và giữ sắp xếp theo `occurred_at` giảm dần. Firestore Console có Query Builder; truy vấn Firestore hỗ trợ sắp xếp theo field và giới hạn số kết quả.
+
+Sau khi cập nhật app và có event mới được đồng bộ, có thể mở thẳng `latest_activity/global` hoặc `latest_activity/user_1001`. Đây là snapshot mới nhất được ghi đè, còn lịch sử đầy đủ vẫn ở `activity_events`. Các document latest chỉ được tạo/cập nhật từ event mới sau khi chạy bản code này; dùng Query Builder để tra những event đã sync trước đó.
 
 ## 4. Redis keys thường dùng
 
@@ -132,6 +139,7 @@ Sau vài giây refresh Data:
 - session_history có session mới status open, created_at, expires_at.
 - user_auth_stats/1001 và system_auth_stats/total tăng login_success_total.
 - Receipt tồn tại và checkpoint của audit:auth:global tiến lên.
+- Mở latest_activity/global và latest_activity/user_1001 để xem event vừa xử lý nhanh; hai document này được ghi đè khi có event mới hơn.
 
 **Giải thích:** Redis cấp và kiểm tra phiên đang sống; worker đọc stream rồi ghi bản lưu dài hạn sang Firestore.
 

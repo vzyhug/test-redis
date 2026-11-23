@@ -147,6 +147,9 @@ async function applyEvent(source, entry) {
   const receiptId = crypto.createHash('sha256').update(`${SOURCE_EPOCH}:${source}:${entry.id}`).digest('hex');
   const receiptRef = firestore.collection('auth_event_receipts').doc(receiptId);
   const eventRef = firestore.collection('activity_events').doc(event.eventId);
+  const latestCollection = firestore.collection('latest_activity');
+  const latestGlobalRef = latestCollection.doc('global');
+  const latestUserRef = event.userId ? latestCollection.doc(`user_${event.userId}`) : null;
   const systemRef = firestore.collection('system_auth_stats').doc('total');
   const userRef = event.userId ? firestore.collection('user_auth_stats').doc(event.userId) : null;
   const endingReason = {
@@ -166,9 +169,10 @@ async function applyEvent(source, entry) {
   ]));
 
   await firestore.runTransaction(async (transaction) => {
-    const [checkpointSnap, receiptSnap, eventSnap, systemSnap, userSnap, ...sessionSnaps] = await Promise.all([
+    const [checkpointSnap, receiptSnap, eventSnap, systemSnap, userSnap, latestGlobalSnap, latestUserSnap, ...sessionSnaps] = await Promise.all([
       transaction.get(checkpointRef), transaction.get(receiptRef), transaction.get(eventRef),
       transaction.get(systemRef), userRef ? transaction.get(userRef) : Promise.resolve(null),
+      transaction.get(latestGlobalRef), latestUserRef ? transaction.get(latestUserRef) : Promise.resolve(null),
       ...Array.from(sessionRefsMap.values(), (ref) => transaction.get(ref)),
     ]);
     const previousId = checkpointSnap.get('last_stream_id') || '0-0';
@@ -245,6 +249,21 @@ async function applyEvent(source, entry) {
             source_epoch: SOURCE_EPOCH, source_stream_id: entry.id,
           }, { merge: true });
         }
+      }
+
+      const latestSnapshot = {
+        ...event.normalized,
+        occurred_at_ms: event.occurredMs,
+        ingested_at: FieldValue.serverTimestamp(),
+        schema_version: 1,
+      };
+      const isAtLeastAsRecent = (snapshot) => !snapshot?.exists
+        || Number(snapshot.get('occurred_at_ms') || 0) <= event.occurredMs;
+      if (isAtLeastAsRecent(latestGlobalSnap)) {
+        transaction.set(latestGlobalRef, latestSnapshot);
+      }
+      if (latestUserRef && isAtLeastAsRecent(latestUserSnap)) {
+        transaction.set(latestUserRef, latestSnapshot);
       }
     }
     transaction.set(checkpointRef, {

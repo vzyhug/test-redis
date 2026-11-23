@@ -34,7 +34,11 @@ activity_events/{event_id}          Một document cho một sự kiện
 system_auth_stats/total             Tổng toàn hệ thống (quy mô demo)
 auth_event_receipts/{event_id}       Dấu đã áp dụng sự kiện, chống đếm lại
 auth_sync_checkpoints/{source_id}   Vị trí worker đã xử lý trong từng Stream
+latest_activity/global              Event mới nhất toàn hệ thống (snapshot ghi đè)
+latest_activity/user_{uid}           Event mới nhất theo user (snapshot ghi đè)
 ```
+
+`latest_activity` là lối tra nhanh trong Firebase Console. Worker cập nhật document `global` và `user_{uid}` khi xử lý event mới hơn; lịch sử đầy đủ vẫn nằm trong `activity_events`. Hai document snapshot này không tích lũy theo từng log.
 
 Các collection đều ở cấp gốc. Tạo document không tạo quan hệ khóa ngoại tự động; backend/worker kiểm tra uid và phân quyền. Khi xóa user phải có quy trình xóa/ẩn danh các document liên quan.
 
