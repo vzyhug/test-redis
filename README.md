@@ -15,5 +15,5 @@ The runnable application source and setup instructions are in [README-app.md](RE
 
 ## Trạng thái nhánh Firebase
 
-Ứng dụng có nhánh đồng bộ Firestore tùy chọn để lưu hồ sơ, audit/security events, thống kê đăng nhập và lịch sử phiên. Redis vẫn quyết định phiên đang hiệu lực và thu hồi phiên. Bật nhánh này theo hướng dẫn **Durable Firebase / Firestore storage** trong `README-app.md`; mặc định nó tắt để giữ cách chạy demo Redis hiện tại. Tài liệu Firestore và indexes mô tả schema đích; indexes/TTL vẫn cần cấu hình trên Firebase project.
+Ứng dụng có nhánh Firestore tùy chọn chỉ lưu hồ sơ và thống kê tổng hợp; Redis vẫn giữ phiên đang hiệu lực, thu hồi phiên, khóa đăng nhập, cảnh báo và lịch sử audit chi tiết. Bật nhánh này theo hướng dẫn **Durable Firebase / Firestore storage** trong `README-app.md`.
 

@@ -1,6 +1,6 @@
 # Kịch bản demo chi tiết Redis Session Manager
 
-Tài liệu này hướng dẫn thao tác từng chức năng trên web và đối chiếu kết quả ở F12, Redis Insight, Firebase Console. Redis giữ trạng thái xác thực đang hoạt động; worker nền đồng bộ hồ sơ, event và lịch sử sang Firestore.
+Tài liệu này hướng dẫn thao tác từng chức năng trên web và đối chiếu kết quả ở F12, Redis Insight, Firebase Console. Redis giữ phiên, lock, cảnh báo và lịch sử chi tiết. Firestore chỉ giữ hồ sơ cùng số liệu tổng hợp và hoạt động gần nhất, được cập nhật đè trên document cố định.
 
 ## 1. Tài khoản demo và chức năng
 
@@ -57,7 +57,7 @@ Không chia sẻ cookie hoặc HAR. Cookie sessionId là thông tin xác thực.
 - Redis Insight cho thấy trạng thái phiên, lock, audit và alert hiện tại.
 - Firestore cập nhật bất đồng bộ: chờ vài giây rồi refresh.
 - Backend kiểm tra phiên ở Redis. Firestore không quyết định phiên có còn hợp lệ hay không.
-- Security Center giữ trạng thái alert hiện tại trong Redis. Firestore nhận security events vào activity_events; không có collection Firestore phản ánh trạng thái alert hiện tại.
+- Security Center giữ alert và lịch sử xử lý trong Redis. Firestore chỉ cập nhật last_activity_* và checkpoint; không tạo security-event documents.
 - Cookie sessionId là HttpOnly. Thấy trong Application → Cookies nhưng không đọc được bằng document.cookie là bình thường.
 
 ### Các collection Firestore cần quan sát
@@ -65,21 +65,17 @@ Không chia sẻ cookie hoặc HAR. Cookie sessionId là thông tin xác thực.
 | Collection/document | Mong đợi |
 |---|---|
 | users/1001, users/1002 | Profile allowlist, không có passwordHash |
-| activity_events | Event auth/security đã đồng bộ |
-| session_history | Lịch sử mở/kết thúc phiên bằng opaque reference |
 | user_auth_stats/<user_id> | Thống kê xác thực từng user |
 | system_auth_stats/total | Thống kê toàn hệ thống |
-| auth_event_receipts | Receipt chống áp dụng event trùng khi retry |
 | auth_sync_checkpoints | Cursor đã đồng bộ của từng stream |
-| latest_activity/global, latest_activity/user_<userId> | Snapshot event mới nhất toàn hệ thống và theo user; document được cập nhật lại, không tăng theo số log |
 
-Firestore không nhận password hash, cookie, Redis session ID thô hoặc management ID.
+Firestore không nhận password hash, cookie, Redis session ID thô, management ID hoặc từng log/session document.
 
-### Tìm log mới nhất ngay trong Firebase Console
+### Tìm nhanh thông tin mới nhất
 
-Để xem dữ liệu đã có trước khi cập nhật code: vào Firestore Database → Data → **Query Builder**, chọn collection `activity_events`, đặt `Order by` là `occurred_at` theo thứ tự giảm dần (descending), đặt giới hạn 10 rồi chạy query. Nếu muốn chỉ xem một user, thêm điều kiện `user_id` bằng `1001` và giữ sắp xếp theo `occurred_at` giảm dần. Firestore Console có Query Builder; truy vấn Firestore hỗ trợ sắp xếp theo field và giới hạn số kết quả.
+Mở Firestore Database → Data → system_auth_stats → document total. Xem last_activity_at, last_activity_type, last_activity_result và login counters. Với một tài khoản cụ thể, mở user_auth_stats → document theo user ID (ví dụ 1001). Các document này được cập nhật đè, không tạo thêm document theo từng hoạt động. Firebase Console hỗ trợ Query Builder nếu cần lọc collection theo field. [Tài liệu Firebase Console](https://firebase.google.com/docs/firestore/using-console).
 
-Sau khi cập nhật app và có event mới được đồng bộ, có thể mở thẳng `latest_activity/global` hoặc `latest_activity/user_1001`. Đây là snapshot mới nhất được ghi đè, còn lịch sử đầy đủ vẫn ở `activity_events`. Các document latest chỉ được tạo/cập nhật từ event mới sau khi chạy bản code này; dùng Query Builder để tra những event đã sync trước đó.
+Các collection activity_events, session_history, auth_event_receipts và latest_activity có thể còn dữ liệu từ bản chạy trước. Code mới không thêm dữ liệu vào chúng; muốn xóa dữ liệu cũ phải backup trước và xóa riêng sau khi xác nhận.
 
 ## 4. Redis keys thường dùng
 
@@ -135,11 +131,8 @@ Key chỉ xuất hiện khi chức năng tương ứng tạo dữ liệu.
 Sau vài giây refresh Data:
 
 - users/1001 có profile.
-- activity_events có login_success, user_id 1001.
-- session_history có session mới status open, created_at, expires_at.
-- user_auth_stats/1001 và system_auth_stats/total tăng login_success_total.
-- Receipt tồn tại và checkpoint của audit:auth:global tiến lên.
-- Mở latest_activity/global và latest_activity/user_1001 để xem event vừa xử lý nhanh; hai document này được ghi đè khi có event mới hơn.
+- user_auth_stats/1001 và system_auth_stats/total tăng login_success_total, đồng thời last_activity_at/type cập nhật.
+- Checkpoint audit:auth:global tiến lên. Không tạo activity_events, session_history hay receipt document.
 
 **Giải thích:** Redis cấp và kiểm tra phiên đang sống; worker đọc stream rồi ghi bản lưu dài hạn sang Firestore.
 
@@ -151,7 +144,7 @@ Sau vài giây refresh Data:
 4. Mở cửa sổ ẩn danh, login cùng user. Mỗi trình duyệt có cookie/session riêng.
 5. Dashboard cho thấy số phiên và giới hạn tối đa 3.
 
-Firestore không ghi một event cho mỗi lần refresh/heartbeat. last_seen_at của session_history hiện khởi tạo ở thời điểm tạo phiên, không phải heartbeat realtime.
+Firestore không ghi một event hay session document khi refresh/heartbeat. Phiên và TTL chỉ kiểm tra trong Redis.
 
 ## 7. Đăng nhập sai và khóa 10 giây
 
@@ -166,7 +159,7 @@ Kết quả mong đợi:
 - F12: các lần sai trả 401; lúc bị khóa trả 429, header Retry-After gần 10. Không cấp cookie phiên mới.
 - Redis: auth:lock:nguyenvana có TTL; audit:auth:global có LOGIN_FAILED/LOGIN_LOCKED; không có session mới do lần đăng nhập sai.
 - Security Center có thể có alert LOGIN_LOCKOUT.
-- Firestore sau sync: activity_events nhận login_failed/login_locked và thống kê thất bại tương ứng.
+- Firestore sau sync: login_failed_total và last_activity_* trên stats được cập nhật; không sinh log document.
 - Sau khi TTL hết, login đúng hoạt động lại.
 
 ## 8. Thu hồi một phiên USER
@@ -179,7 +172,7 @@ Kiểm tra:
 
 - F12: DELETE /api/sessions/<managementId> thành công; browser đích nhận 401 khi refresh.
 - Redis: hash phiên bị xóa, ID mất khỏi Set và Sorted Set; audit có SESSION_REVOKED.
-- Firestore: activity_events có session_revoked; session_history chuyển revoked và có ended_at.
+- Firestore: chỉ last_activity_* trên stats được cập nhật; session/revoke history chi tiết vẫn ở Redis.
 - Phiên dùng để thao tác vẫn hoạt động nếu thu hồi phiên khác.
 
 ## 9. Logout tất cả thiết bị USER
@@ -193,7 +186,7 @@ Kiểm tra:
 - F12: POST /api/logout-all thành công; cookie hiện tại bị xóa.
 - Browser kia không còn xác thực, request trả 401.
 - Redis: SCARD user:sessions:1001 trả 0; audit có LOGOUT_ALL.
-- Firestore: activity_events có logout_all; các session_history open kết thúc sau khi worker sync.
+- Firestore: chỉ last_activity_* trên stats được cập nhật; danh sách session và logout history vẫn ở Redis.
 
 ## 10. Lịch sử hoạt động cá nhân USER
 
@@ -206,7 +199,7 @@ Kiểm tra:
 - F12: GET /api/history?... trả 200; xem eventType/from/to/limit và cursor khi phân trang.
 - Web chỉ hiển thị lịch sử user đang đăng nhập.
 - Redis source là audit:auth:user:1001.
-- Firestore activity_events là bản lưu dài hạn; trang này hiện đọc Redis, không query Firestore.
+- Firestore stats chỉ lưu tổng hợp; trang lịch sử này đọc Redis, không query Firestore.
 - Dữ liệu cũ hơn retention Redis có thể không còn trong trang.
 
 ## 11. Trung tâm bảo mật USER
@@ -224,21 +217,21 @@ Kiểm tra:
 
 - F12: GET /api/security/overview, GET /api/security/alerts, GET /api/security/alerts/<alertId> trả 200.
 - Redis: kiểm tra security:alert:<alertId>, security:user:alerts:1001 và index trạng thái.
-- Firestore: không có trạng thái alert hiện tại; chỉ có security event được mirror trong activity_events.
+- Firestore: không lưu trạng thái hay lịch sử chi tiết của alert; chỉ cập nhật last_activity_* trên stats.
 
 ### Đánh dấu đã xem
 
 1. Trong chi tiết alert, bấm Đánh dấu đã xem.
 2. F12: PATCH /api/security/alerts/<alertId>/read thành công.
 3. Redis: readAt cập nhật; security:alerts:events và security:alert:events:<alertId> có event.
-4. Firestore: sau sync, activity_events có event xử lý bảo mật.
+4. Firestore: sau sync, last_activity_* trên stats đổi; không tạo document log.
 
 ### Xác nhận an toàn
 
 1. Mở alert đang mở, bấm Xác nhận an toàn.
 2. F12: PATCH /api/security/alerts/<alertId>/resolve thành công.
 3. Redis: status thành RESOLVED_SAFE, chuyển từ index open sang resolved.
-4. Firestore: security event được đồng bộ; checkpoint security stream tiến lên.
+4. Firestore: chỉ last_activity_* và checkpoint security stream được cập nhật.
 
 ### Thu hồi phiên liên quan
 
@@ -247,7 +240,7 @@ Kiểm tra:
 3. F12: POST /api/security/alerts/<alertId>/revoke-session thành công.
 4. Redis: phiên bị thu hồi, alert thành RESOLVED_REVOKED, audit/security streams có event.
 5. Nếu thu hồi phiên hiện tại, cookie bị xóa và user về login; nếu là phiên khác, browser đó bị từ chối ở request tiếp theo.
-6. Firestore: event và session history được đồng bộ khi có reference liên quan.
+6. Firestore: chỉ stats/checkpoint được cập nhật; phiên và chi tiết xử lý vẫn nằm Redis.
 
 ## 12. Báo cáo CSV USER
 
@@ -297,7 +290,7 @@ Các export đọc Redis data còn trong retention, không query Firestore. Ph�
 
 - F12: DELETE /api/admin/users/1001/sessions/<managementId> thành công.
 - Redis: session/index bị xóa; audit có ADMIN_SESSION_REVOKED.
-- Firestore: activity event được sync, session_history chuyển revoked.
+- Firestore: stats/checkpoint được cập nhật; audit chi tiết và phiên nằm Redis.
 - Nếu Admin thu hồi phiên hiện tại của chính mình, Admin bị đăng xuất.
 
 ### Admin logout tất cả phiên user
@@ -307,7 +300,7 @@ Các export đọc Redis data còn trong retention, không query Firestore. Ph�
 
 - F12: POST /api/admin/users/1001/logout-all thành công.
 - Redis: hết phiên active; audit ADMIN_LOGOUT_ALL gồm số phiên bị thu hồi.
-- Firestore: activity event, cập nhật session history/checkpoint sau worker.
+- Firestore: stats/checkpoint được cập nhật; không tạo event/session document.
 
 ## 14. Lịch sử hệ thống ADMIN
 
@@ -317,7 +310,7 @@ Các export đọc Redis data còn trong retention, không query Firestore. Ph�
 
 - F12: GET /api/admin/history?... → 200.
 - Redis: nguồn audit:auth:global; có actor/target khi event chứa hai bên.
-- Firestore: activity_events là bản dài hạn; UI hiện đọc Redis.
+- Firestore: chỉ có stats tổng hợp; UI đọc audit stream từ Redis.
 - Đăng nhập USER rồi thử mở /admin.html hoặc /admin-history.html: quyền bị từ chối/đưa về dashboard.
 
 ## 15. Trung tâm bảo mật ADMIN
@@ -329,7 +322,7 @@ Các export đọc Redis data còn trong retention, không query Firestore. Ph�
 
 - F12: GET /api/admin/security/overview, GET /api/admin/security/alerts, API chi tiết và PATCH/POST thao tác trả thành công.
 - Redis: global alert hash/index/events; khi thu hồi kiểm tra session và audit.
-- Firestore: activity_events nhận security events; Redis vẫn giữ trạng thái alert hiện tại.
+- Firestore: chỉ last_activity_* tổng hợp được cập nhật; trạng thái và lịch sử alert ở Redis.
 - Gọi chức năng Admin bằng USER phải bị 403.
 
 ## 16. Báo cáo CSV ADMIN
@@ -351,7 +344,7 @@ Các file được tạo từ Redis data còn lưu, không phải truy vấn Fir
 1. Bấm biểu tượng đăng xuất ở thanh bên.
 2. F12: POST /api/logout thành công, cookie bị xóa.
 3. Redis: session hash bị xóa, ID bị gỡ khỏi Set/Sorted Set; stream có LOGOUT.
-4. Firestore: activity_events nhận logout; session_history chuyển kết thúc sau worker.
+4. Firestore: chỉ last_activity_* và checkpoint được cập nhật; không tạo log/session document.
 5. Refresh dashboard: yêu cầu đăng nhập lại.
 
 ## 18. Lệnh đọc nhanh trong Redis Insight CLI
@@ -378,13 +371,13 @@ TTL trả -2 nếu key không tồn tại, -1 nếu key không có TTL. Stream r
 
 ## 19. Checklist kết thúc
 
-- [ ] USER login thành công, F12 200, Redis có phiên, Firestore có profile/event/session history.
+- [ ] USER login thành công, F12 200, Redis có phiên, Firestore profile và stats được cập nhật.
 - [ ] Refresh vẫn authenticated và TTL Redis còn.
 - [ ] Logout/revoke làm phiên tương ứng mất hiệu lực.
 - [ ] Logout-all làm các browser khác bị logout.
 - [ ] Nếu thử sai, lock TTL hết và user login lại được.
 - [ ] USER history lọc đúng; Admin xem được audit toàn hệ thống.
-- [ ] Security Center thay đổi trạng thái alert trong Redis; event xuất hiện ở Firestore sau sync.
+- [ ] Security Center thay đổi trạng thái alert ở Redis; Firestore chỉ cập nhật mốc hoạt động tổng hợp.
 - [ ] Admin thu hồi phiên user thành công.
 - [ ] Ba loại CSV tải xuống đúng.
 - [ ] Không để lộ cookie, .env, credential JSON.
@@ -401,5 +394,5 @@ TTL trả -2 nếu key không tồn tại, -1 nếu key không có TTL. Stream r
 | Không thấy Security alert | Login từ môi trường mới sau baseline hoặc tạo lockout; alert phụ thuộc điều kiện phát hiện |
 | USER không vào được trang Admin | Dùng tranthib, tài khoản role ADMIN |
 
-Firestore worker đọc Redis Streams, retry từ checkpoint khi ghi lỗi. Tuy nhiên stream Redis có retention mặc định khoảng 30 ngày; mất Redis hoặc worker dừng quá lâu có thể làm mất event chưa sync. Các trang history/security/admin và CSV đang đọc Redis, Firestore là bản lưu hồ sơ/event/session history/thống kê chứ không thay Redis làm query backend.
+Firestore worker đọc Redis Streams, retry từ checkpoint khi ghi lỗi. Tuy nhiên stream Redis có retention mặc định khoảng 30 ngày; mất Redis hoặc worker dừng quá lâu có thể làm hụt số liệu tổng hợp. Các trang history/security/admin và CSV đọc Redis. Firestore chỉ lưu hồ sơ, bộ đếm và hoạt động gần nhất trên document stats; không lưu bản sao từng log/session. Collection lịch sử do bản cũ tạo vẫn còn cho đến khi được dọn riêng.
 

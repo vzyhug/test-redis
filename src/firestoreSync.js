@@ -97,45 +97,15 @@ function stableEvent(source, streamId, fields) {
     throw new Error(`Invalid occurredAtMs in ${source}/${streamId}`);
   }
   const isSecurity = source === 'security:alerts:events';
-  const type = isSecurity ? String(fields.eventType || 'SECURITY_EVENT') : String(fields.eventType || 'UNKNOWN');
-  const eventId = isSecurity ? `security-${SOURCE_EPOCH}-${streamId}` : String(fields.eventId || `audit-${streamId}`);
+  const rawType = String(fields.eventType || (isSecurity ? 'SECURITY_EVENT' : 'UNKNOWN'));
+  const eventType = isSecurity ? rawType.toLowerCase() : (TYPE_MAP[rawType] || rawType.toLowerCase());
   const userId = isSecurity ? String(fields.userId || '') : String(fields.targetUserId || fields.actorUserId || '');
-  const payload = isSecurity
-    ? { alert_id: String(fields.alertId || ''), actor_user_id: String(fields.actorUserId || '') || null, details: String(fields.details || '').slice(0, 256) || null }
-    : {
-      actor_user_id: String(fields.actorUserId || '') || null,
-      actor_role: String(fields.actorRole || '') || null,
-      actor_username: String(fields.actorUsername || '') || null,
-      target_user_id: String(fields.targetUserId || '') || null,
-      username: String(fields.username || '') || null,
-      revoked_count: fields.revokedCount === undefined ? null : Number(fields.revokedCount),
-      reason: String(fields.reason || '') || null,
-      created_at_ms: fields.createdAtMs === undefined ? null : Number(fields.createdAtMs),
-      expires_at_ms: fields.expiresAtMs === undefined ? null : Number(fields.expiresAtMs),
-      session_refs: String(fields.sessionRefs || '').split(',').filter(Boolean),
-    };
-  const normalized = {
-    event_id: eventId,
-    event_type: isSecurity ? type.toLowerCase() : (TYPE_MAP[type] || type.toLowerCase()),
-    user_id: userId || null,
-    session_ref: String(fields.sessionRef || '') || null,
-    occurred_at: Timestamp.fromMillis(occurredMs),
-    result: isSecurity ? 'recorded' : String(fields.result || '').toLowerCase() || 'unknown',
-    reason: String(fields.reason || fields.details || '') || null,
-    ip: isSecurity ? null : String(fields.ip || '') || null,
-    device_name: isSecurity ? null : String(fields.device || '') || null,
-    request_id: eventId,
-    source_epoch: SOURCE_EPOCH,
-    source_stream_key: source,
-    source_stream_id: streamId,
-    payload,
-    schema_version: 1,
-  };
-  const hashable = { ...normalized, occurred_at_ms: occurredMs };
-  const payloadHash = crypto.createHash('sha256').update(JSON.stringify(hashable)).digest('hex');
   return {
-    eventId, occurredMs, userId, normalized, payloadHash,
-    eventType: type, isSecurity, sessionRef: normalized.session_ref,
+    occurredMs,
+    userId: userId || null,
+    eventType,
+    isSecurity,
+    result: isSecurity ? 'recorded' : String(fields.result || '').toLowerCase() || 'unknown',
   };
 }
 
@@ -144,131 +114,62 @@ async function applyEvent(source, entry) {
   const fields = entry.message || {};
   const event = stableEvent(source, entry.id, fields);
   const checkpointRef = firestore.collection('auth_sync_checkpoints').doc(sourceId(source));
-  const receiptId = crypto.createHash('sha256').update(`${SOURCE_EPOCH}:${source}:${entry.id}`).digest('hex');
-  const receiptRef = firestore.collection('auth_event_receipts').doc(receiptId);
-  const eventRef = firestore.collection('activity_events').doc(event.eventId);
-  const latestCollection = firestore.collection('latest_activity');
-  const latestGlobalRef = latestCollection.doc('global');
-  const latestUserRef = event.userId ? latestCollection.doc(`user_${event.userId}`) : null;
   const systemRef = firestore.collection('system_auth_stats').doc('total');
   const userRef = event.userId ? firestore.collection('user_auth_stats').doc(event.userId) : null;
-  const endingReason = {
-    LOGOUT: 'user_logout', SESSION_REVOKED: 'admin_revoke',
-    SESSION_AUTO_REVOKED: 'session_limit', ADMIN_SESSION_REVOKED: 'admin_revoke',
-    LOGOUT_ALL: 'logout_all', ADMIN_LOGOUT_ALL: 'admin_logout_all',
-  }[event.eventType] || null;
-  const sessionRefs = new Set(event.sessionRef ? [event.sessionRef] : []);
-  if (['LOGOUT_ALL', 'ADMIN_LOGOUT_ALL'].includes(event.eventType)) {
-    for (const ref of event.normalized.payload.session_refs) sessionRefs.add(ref);
-  }
-  const sessionRefList = event.eventType === 'LOGIN_SUCCESS' && event.sessionRef
-    ? [event.sessionRef] : ['LOGOUT', 'SESSION_REVOKED', 'SESSION_AUTO_REVOKED', 'ADMIN_SESSION_REVOKED', 'LOGOUT_ALL', 'ADMIN_LOGOUT_ALL'].includes(event.eventType)
-      ? Array.from(sessionRefs) : [];
-  const sessionRefsMap = new Map(sessionRefList.map((ref) => [
-    ref, firestore.collection('session_history').doc(ref),
-  ]));
 
   await firestore.runTransaction(async (transaction) => {
-    const [checkpointSnap, receiptSnap, eventSnap, systemSnap, userSnap, latestGlobalSnap, latestUserSnap, ...sessionSnaps] = await Promise.all([
-      transaction.get(checkpointRef), transaction.get(receiptRef), transaction.get(eventRef),
-      transaction.get(systemRef), userRef ? transaction.get(userRef) : Promise.resolve(null),
-      transaction.get(latestGlobalRef), latestUserRef ? transaction.get(latestUserRef) : Promise.resolve(null),
-      ...Array.from(sessionRefsMap.values(), (ref) => transaction.get(ref)),
+    const [checkpointSnap, systemSnap, userSnap] = await Promise.all([
+      transaction.get(checkpointRef), transaction.get(systemRef),
+      userRef ? transaction.get(userRef) : Promise.resolve(null),
     ]);
     const previousId = checkpointSnap.get('last_stream_id') || '0-0';
     if (compareStreamIds(entry.id, previousId) <= 0) return;
-    if (receiptSnap.exists) {
-      if (receiptSnap.get('payload_hash') !== event.payloadHash) {
-        throw new Error(`Firestore receipt payload conflict for ${source}/${entry.id}`);
-      }
-      if (!eventSnap.exists) throw new Error(`Firestore receipt exists without event ${event.eventId}`);
-    } else {
-      if (eventSnap.exists) throw new Error(`Firestore event exists without receipt ${event.eventId}`);
-      transaction.create(eventRef, {
-        ...event.normalized,
-        ingested_at: FieldValue.serverTimestamp(),
-      });
-      transaction.create(receiptRef, {
-        applied_at: FieldValue.serverTimestamp(), payload_hash: event.payloadHash, schema_version: 1,
-      });
 
-      if (!event.isSecurity) {
-        const system = systemSnap.data() || {};
-        const userStats = userSnap?.data() || {};
-        const systemPatch = { updated_at: FieldValue.serverTimestamp(), schema_version: 1 };
-        const userPatch = { user_id: event.userId, updated_at: FieldValue.serverTimestamp(), schema_version: 1 };
-        if (event.eventType === 'LOGIN_SUCCESS') {
-          systemPatch.login_success_total = Number(system.login_success_total || 0) + 1;
-          userPatch.login_success_total = Number(userStats.login_success_total || 0) + 1;
-          const at = event.normalized.occurred_at;
-          if (!system.counting_started_at) systemPatch.counting_started_at = at;
-          if (!userStats.counting_started_at) userPatch.counting_started_at = at;
-          if (!system.last_login_at || system.last_login_at.toMillis() < event.occurredMs) systemPatch.last_login_at = at;
-          if (!userStats.last_login_at || userStats.last_login_at.toMillis() < event.occurredMs) userPatch.last_login_at = at;
-        } else if (event.eventType === 'LOGIN_FAILED') {
-          systemPatch.login_failed_total = Number(system.login_failed_total || 0) + 1;
-          if (!event.userId) systemPatch.login_failed_unknown_total = Number(system.login_failed_unknown_total || 0) + 1;
-          else {
-            userPatch.login_failed_total = Number(userStats.login_failed_total || 0) + 1;
-            if (!userStats.counting_started_at) userPatch.counting_started_at = event.normalized.occurred_at;
-            if (!userStats.last_failed_login_at || userStats.last_failed_login_at.toMillis() < event.occurredMs) userPatch.last_failed_login_at = event.normalized.occurred_at;
-          }
-        }
-        transaction.set(systemRef, systemPatch, { merge: true });
-        if (userRef) transaction.set(userRef, userPatch, { merge: true });
-      }
+    const system = systemSnap.data() || {};
+    const userStats = userSnap?.data() || {};
+    const occurredAt = Timestamp.fromMillis(event.occurredMs);
+    const systemPatch = { updated_at: FieldValue.serverTimestamp(), schema_version: 1 };
+    const systemLastMs = Number(system.last_activity_at_ms || 0);
+    if (event.occurredMs >= systemLastMs) {
+      systemPatch.last_activity_at = occurredAt;
+      systemPatch.last_activity_at_ms = event.occurredMs;
+      systemPatch.last_activity_type = event.eventType;
+      systemPatch.last_activity_result = event.result;
+    }
+    const userPatch = event.userId ? {
+      user_id: event.userId, updated_at: FieldValue.serverTimestamp(), schema_version: 1,
+    } : null;
+    const userLastMs = Number(userStats.last_activity_at_ms || 0);
+    if (userPatch && event.occurredMs >= userLastMs) {
+      userPatch.last_activity_at = occurredAt;
+      userPatch.last_activity_at_ms = event.occurredMs;
+      userPatch.last_activity_type = event.eventType;
+      userPatch.last_activity_result = event.result;
+    }
 
-      if (event.eventType === 'LOGIN_SUCCESS' && event.sessionRef) {
-        const createdAtMs = Number(event.normalized.payload.created_at_ms);
-        const expiresAtMs = Number(event.normalized.payload.expires_at_ms);
-        if (!Number.isSafeInteger(createdAtMs) || !Number.isSafeInteger(expiresAtMs)) {
-          throw new Error(`Login event is missing session timestamps at ${source}/${entry.id}`);
-        }
-        const oldSession = sessionSnaps[0];
-        transaction.set(sessionRefsMap.get(event.sessionRef), {
-          session_ref: event.sessionRef, user_id: event.userId, status: 'open',
-          created_at: Timestamp.fromMillis(createdAtMs), last_seen_at: Timestamp.fromMillis(createdAtMs),
-          expires_at: Timestamp.fromMillis(expiresAtMs), absolute_expires_at: null,
-          ended_at: null, end_reason: null, auth_method: 'password',
-          ip_created: event.normalized.ip, ip_last: event.normalized.ip, user_agent: null,
-          device_name: event.normalized.device_name, creation_event_id: event.eventId,
-          last_event_id: event.eventId, source_epoch: SOURCE_EPOCH, source_stream_id: entry.id,
-          ingested_at: oldSession.exists ? oldSession.get('ingested_at') : FieldValue.serverTimestamp(),
-          updated_at: FieldValue.serverTimestamp(), expire_at: null, schema_version: 1,
-        }, { merge: true });
-      } else if (sessionRefList.length) {
-        for (let index = 0; index < sessionRefList.length; index += 1) {
-          const ref = sessionRefList[index];
-          const sessionSnap = sessionSnaps[index];
-          if (!sessionSnap.exists || sessionSnap.get('status') !== 'open') continue;
-          const status = ['SESSION_REVOKED', 'SESSION_AUTO_REVOKED', 'ADMIN_SESSION_REVOKED'].includes(event.eventType)
-            ? 'revoked' : 'logged_out';
-          transaction.set(sessionRefsMap.get(ref), {
-            status, ended_at: event.normalized.occurred_at, end_reason: endingReason,
-            last_event_id: event.eventId, updated_at: FieldValue.serverTimestamp(),
-            source_epoch: SOURCE_EPOCH, source_stream_id: entry.id,
-          }, { merge: true });
-        }
+    if (!event.isSecurity && event.eventType === 'login_success') {
+      systemPatch.login_success_total = Number(system.login_success_total || 0) + 1;
+      if (!system.counting_started_at) systemPatch.counting_started_at = occurredAt;
+      if (!system.last_login_at || system.last_login_at.toMillis() < event.occurredMs) systemPatch.last_login_at = occurredAt;
+      if (userPatch) {
+        userPatch.login_success_total = Number(userStats.login_success_total || 0) + 1;
+        if (!userStats.counting_started_at) userPatch.counting_started_at = occurredAt;
+        if (!userStats.last_login_at || userStats.last_login_at.toMillis() < event.occurredMs) userPatch.last_login_at = occurredAt;
       }
-
-      const latestSnapshot = {
-        ...event.normalized,
-        occurred_at_ms: event.occurredMs,
-        ingested_at: FieldValue.serverTimestamp(),
-        schema_version: 1,
-      };
-      const isAtLeastAsRecent = (snapshot) => !snapshot?.exists
-        || Number(snapshot.get('occurred_at_ms') || 0) <= event.occurredMs;
-      if (isAtLeastAsRecent(latestGlobalSnap)) {
-        transaction.set(latestGlobalRef, latestSnapshot);
-      }
-      if (latestUserRef && isAtLeastAsRecent(latestUserSnap)) {
-        transaction.set(latestUserRef, latestSnapshot);
+    } else if (!event.isSecurity && event.eventType === 'login_failed') {
+      systemPatch.login_failed_total = Number(system.login_failed_total || 0) + 1;
+      if (!event.userId) systemPatch.login_failed_unknown_total = Number(system.login_failed_unknown_total || 0) + 1;
+      else if (userPatch) {
+        userPatch.login_failed_total = Number(userStats.login_failed_total || 0) + 1;
+        if (!userStats.counting_started_at) userPatch.counting_started_at = occurredAt;
+        if (!userStats.last_failed_login_at || userStats.last_failed_login_at.toMillis() < event.occurredMs) userPatch.last_failed_login_at = occurredAt;
       }
     }
+
+    transaction.set(systemRef, systemPatch, { merge: true });
+    if (userRef && userPatch) transaction.set(userRef, userPatch, { merge: true });
     transaction.set(checkpointRef, {
-      source_epoch: SOURCE_EPOCH, source_stream_key: source,
-      last_stream_id: entry.id, last_event_id: event.eventId,
+      source_epoch: SOURCE_EPOCH, source_stream_key: source, last_stream_id: entry.id,
       updated_at: FieldValue.serverTimestamp(), schema_version: 1,
     }, { merge: true });
   });
