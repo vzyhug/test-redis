@@ -1,6 +1,5 @@
 const { client } = require('./redisClient');
 const { listUserSessions } = require('./sessionService');
-const crypto = require('node:crypto');
 
 const USER_KEY_PATTERN = /^user:(?!sessions(?::|$))([^:]+)$/;
 
@@ -47,21 +46,62 @@ function validateAccount(input, { creating = false } = {}) {
   return { username, email, role };
 }
 
+async function allocateUserId({ username, email, role, passwordHash }) {
+  let maximum = 1002n;
+  let cursor = '0';
+  do {
+    const page = await client.scan(cursor, { MATCH: 'user:*', COUNT: 100 });
+    cursor = String(page.cursor);
+    for (const key of page.keys) {
+      const match = /^user:(\d+)$/.exec(key);
+      if (!match || await client.type(key) !== 'hash') continue;
+      if (!await client.hExists(key, 'username') || !await client.hExists(key, 'role')) continue;
+      const value = BigInt(match[1]);
+      if (value > maximum) maximum = value;
+    }
+  } while (cursor !== '0');
+
+  const userId = await client.eval(`
+    local keyType = redis.call('TYPE', KEYS[1]).ok
+    if keyType ~= 'none' and keyType ~= 'string' then
+      return redis.error_reply('user ID sequence key has invalid type')
+    end
+    local mapType = redis.call('TYPE', KEYS[2]).ok
+    if mapType ~= 'none' and mapType ~= 'string' then return { 'BAD_MAPPING' } end
+    if redis.call('EXISTS', KEYS[2]) == 1 then return { 'USERNAME_EXISTS' } end
+    local current = redis.call('GET', KEYS[1])
+    local minimum = tonumber(ARGV[1])
+    if not minimum or minimum < 1002 then return redis.error_reply('invalid minimum user ID') end
+    if not current or not tonumber(current) or tonumber(current) < minimum then
+      redis.call('SET', KEYS[1], ARGV[1])
+    end
+    for _ = 1, 10000 do
+      local userId = tostring(redis.call('INCR', KEYS[1]))
+      local userKey = 'user:' .. userId
+      if redis.call('TYPE', userKey).ok == 'none' then
+        redis.call('HSET', userKey, 'username', ARGV[2], 'email', ARGV[3], 'role', ARGV[4],
+          'passwordHash', ARGV[5], 'createdAt', ARGV[6])
+        redis.call('SET', KEYS[2], userId)
+        return { 'OK', userId }
+      end
+    end
+    return { 'ID_EXHAUSTED' }
+  `, {
+    keys: ['user:id:sequence', `username:${username}`],
+    arguments: [maximum.toString(), username, email, role, passwordHash, new Date().toISOString()],
+  });
+  return userId;
+}
+
 async function createUser(input, passwordHash) {
   const { username, email, role } = validateAccount(input, { creating: true });
-  const userId = crypto.randomUUID();
-  const result = await client.eval(`
-    local userType = redis.call('TYPE', KEYS[1]).ok
-    local mapType = redis.call('TYPE', KEYS[2]).ok
-    if userType ~= 'none' then return { 'USER_EXISTS' } end
-    if mapType ~= 'none' then return { 'USERNAME_EXISTS' } end
-    redis.call('HSET', KEYS[1], 'username', ARGV[1], 'email', ARGV[2], 'role', ARGV[3],
-      'passwordHash', ARGV[4], 'createdAt', ARGV[5])
-    redis.call('SET', KEYS[2], ARGV[6])
-    return { 'OK' }
-  `, { keys: [`user:${userId}`, `username:${username}`], arguments: [username, email, role, passwordHash, new Date().toISOString(), userId] });
+  const result = await allocateUserId({ username, email, role, passwordHash });
+  if (result[0] === 'BAD_MAPPING' || result[0] === 'ID_EXHAUSTED') {
+    throw accountError('Could not allocate a numeric user ID', 500);
+  }
   if (result[0] === 'USERNAME_EXISTS') throw accountError('Username đã tồn tại', 409);
   if (result[0] !== 'OK') throw accountError('Không thể tạo tài khoản', 409);
+  const userId = String(result[1]);
   return { userId, username, email, role };
 }
 
