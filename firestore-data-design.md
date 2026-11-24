@@ -42,7 +42,7 @@ Profile được ghi vào users/{userId} khi đăng nhập thành công; khi wor
 
 ## Các collection cũ
 
-Các phiên bản trước từng tạo activity_events, session_history, auth_event_receipts và latest_activity. Bản code hiện tại không cập nhật các collection này nữa. Tài liệu cũ vẫn tồn tại trong Firebase cho đến khi chủ project chủ động xóa chúng; việc cập nhật code không tự xóa dữ liệu cũ.
+Các phiên bản trước từng tạo activity_events, session_history, auth_event_receipts và latest_activity. Những collection cũ đã được dọn khỏi project demo. Bản code hiện tại không tạo lại chúng; nếu chạy trên project khác còn dữ liệu cũ, cần backup rồi xóa riêng.
 
 Trước khi xóa collection cũ, hãy xuất/backup nếu cần giữ lịch sử. Không xóa users, user_auth_stats, system_auth_stats hoặc auth_sync_checkpoints nếu muốn giữ profile, bộ đếm và tiến độ worker. Xóa nhầm checkpoint có thể khiến worker đọc lại những entry Redis còn retention.
 

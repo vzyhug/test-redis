@@ -75,7 +75,7 @@ Firestore không nhận password hash, cookie, Redis session ID thô, management
 
 Mở Firestore Database → Data → system_auth_stats → document total. Xem last_activity_at, last_activity_type, last_activity_result và login counters. Với một tài khoản cụ thể, mở user_auth_stats → document theo user ID (ví dụ 1001). Các document này được cập nhật đè, không tạo thêm document theo từng hoạt động. Firebase Console hỗ trợ Query Builder nếu cần lọc collection theo field. [Tài liệu Firebase Console](https://firebase.google.com/docs/firestore/using-console).
 
-Các collection activity_events, session_history, auth_event_receipts và latest_activity có thể còn dữ liệu từ bản chạy trước. Code mới không thêm dữ liệu vào chúng; muốn xóa dữ liệu cũ phải backup trước và xóa riêng sau khi xác nhận.
+Các collection activity_events, session_history, auth_event_receipts và latest_activity cũ đã được dọn khỏi project demo. Code mới không tạo lại chúng. Nếu project khác vẫn có dữ liệu cũ, backup trước khi xóa.
 
 ## 4. Redis keys thường dùng
 
